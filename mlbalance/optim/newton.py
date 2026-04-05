@@ -1,10 +1,8 @@
 import numpy as np
 from tqdm import tqdm
 
-from mlbalance.optim import Optimizer
 
-
-class Newton(Optimizer):
+class Newton:
     def __init__(self, it=500, hess_update_period=10, eig_correction=2.0, step_size=1.0, mu=0.5, print_period=-1, use_tqdm=False):
         """
         Parameters
