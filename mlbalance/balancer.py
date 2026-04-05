@@ -1,11 +1,15 @@
 import numpy as np
 import torch
-from scipy.optimize import minimize
 
-from mlbalance.optim import Newton, Optimizer
+try:
+    from scipy.optimize import minimize
+except ModuleNotFoundError:
+    minimize = None
+
+from mlbalance.optim import Newton
 
 
-def newton_method() -> Optimizer:
+def newton_method():
     return Newton(
         it=512,
         hess_update_period=8,
@@ -15,7 +19,7 @@ def newton_method() -> Optimizer:
     )
 
 
-class BalancerV2:
+class Balancer:
     DEFAULT_REG1 = 0.5
     DEFAULT_REG2 = 0.001
 
@@ -65,6 +69,13 @@ class BalancerV2:
 
     def set_device(self, device: str):
         self._device = device
+
+    def compute_oversampling_budget(self, alpha):
+        alpha = np.asarray(alpha, dtype=self._dtype).reshape(-1)
+        alpha_init = self._init_alpha_np.reshape(-1)
+        weights = alpha_init / np.sum(alpha_init)
+        ratio = alpha / alpha_init
+        return np.sum((ratio - 1.0) * weights)
 
     def loss(self, beta):
         alpha = self._init_alpha * torch.exp(beta)
@@ -132,6 +143,8 @@ class BalancerV2:
         return loss.detach().numpy()
 
     def balance_scipy(self, rnd=0.0, reg1=DEFAULT_REG1, reg2=DEFAULT_REG2, method='Newton-CG', options=None):
+        if minimize is None:
+            raise ModuleNotFoundError('scipy is required for balance_scipy')
         self.set_reg_scales(reg1, reg2)
         self.set_rnd(rnd)
         loss = lambda x: self.compute_loss(x, is_alpha=False)
@@ -142,7 +155,9 @@ class BalancerV2:
         beta -= beta.min()
         return self._init_alpha_np * np.exp(beta)
 
-    def balance(self, rnd=0.0, reg1=DEFAULT_REG1, reg2=DEFAULT_REG2, optimizer: Optimizer = newton_method()):
+    def balance(self, rnd=0.0, reg1=DEFAULT_REG1, reg2=DEFAULT_REG2, optimizer=None):
+        if optimizer is None:
+            optimizer = newton_method()
         self.set_reg_scales(reg1, reg2)
         self.set_rnd(rnd)
         loss = lambda x: self.compute_loss(x, is_alpha=False)
@@ -152,3 +167,106 @@ class BalancerV2:
             x0=np.zeros_like(self._init_alpha_np), fn=loss, grad_fn=grad, hess_fn=hess)
         beta -= beta.min()
         return self._init_alpha_np * np.exp(beta)
+
+    def balance_to_budget(
+        self,
+        oversampling_budget,
+        rnd=0.0,
+        reg2=DEFAULT_REG2,
+        reg1_bounds=(1e-6, DEFAULT_REG1),
+        max_expansions=32,
+        max_iterations=32,
+        budget_tolerance=1e-3,
+        optimizer=None,
+    ):
+        if oversampling_budget < 0:
+            raise ValueError('oversampling_budget must be non-negative')
+
+        reg1_low, reg1_high = reg1_bounds
+        if reg1_low <= 0 or reg1_high <= 0:
+            raise ValueError('reg1_bounds must be strictly positive')
+        if reg1_low >= reg1_high:
+            raise ValueError('reg1_bounds must satisfy low < high')
+
+        low_result = self._balance_for_reg1(reg1_low, rnd=rnd, reg2=reg2, optimizer=optimizer)
+        high_result = self._balance_for_reg1(reg1_high, rnd=rnd, reg2=reg2, optimizer=optimizer)
+        search_history = [
+            {'reg1': float(reg1_low), 'oversampling_budget': float(low_result['oversampling_budget'])},
+            {'reg1': float(reg1_high), 'oversampling_budget': float(high_result['oversampling_budget'])},
+        ]
+
+        for _ in range(max_expansions):
+            if low_result['oversampling_budget'] + budget_tolerance < oversampling_budget:
+                reg1_low /= 10.0
+                low_result = self._balance_for_reg1(reg1_low, rnd=rnd, reg2=reg2, optimizer=optimizer)
+                search_history.append({
+                    'reg1': float(reg1_low),
+                    'oversampling_budget': float(low_result['oversampling_budget']),
+                })
+                continue
+
+            if high_result['oversampling_budget'] - budget_tolerance > oversampling_budget:
+                reg1_high *= 10.0
+                high_result = self._balance_for_reg1(reg1_high, rnd=rnd, reg2=reg2, optimizer=optimizer)
+                search_history.append({
+                    'reg1': float(reg1_high),
+                    'oversampling_budget': float(high_result['oversampling_budget']),
+                })
+                continue
+
+            break
+        else:
+            raise RuntimeError(
+                'Could not bracket the requested oversampling budget with reg1_bounds: '
+                f'low reg1={reg1_low}, OB={low_result["oversampling_budget"]}; '
+                f'high reg1={reg1_high}, OB={high_result["oversampling_budget"]}'
+            )
+
+        if abs(low_result['oversampling_budget'] - oversampling_budget) <= budget_tolerance:
+            low_result['search_history'] = search_history
+            return low_result
+        if abs(high_result['oversampling_budget'] - oversampling_budget) <= budget_tolerance:
+            high_result['search_history'] = search_history
+            return high_result
+
+        mid_result = None
+        reg1_mid = None
+        for _ in range(max_iterations):
+            reg1_mid = np.sqrt(reg1_low * reg1_high)
+            mid_result = self._balance_for_reg1(reg1_mid, rnd=rnd, reg2=reg2, optimizer=optimizer)
+            search_history.append({
+                'reg1': float(reg1_mid),
+                'oversampling_budget': float(mid_result['oversampling_budget']),
+            })
+
+            if abs(mid_result['oversampling_budget'] - oversampling_budget) <= budget_tolerance:
+                mid_result['search_history'] = search_history
+                return mid_result
+
+            if mid_result['oversampling_budget'] > oversampling_budget:
+                reg1_low = reg1_mid
+            else:
+                reg1_high = reg1_mid
+
+        mid_result['search_history'] = search_history
+        return mid_result
+
+    def _balance_for_reg1(self, reg1, rnd=0.0, reg2=DEFAULT_REG2, optimizer=None):
+        alpha = self.balance(rnd=rnd, reg1=reg1, reg2=reg2, optimizer=optimizer)
+        alpha = np.asarray(alpha, dtype=self._dtype).reshape(-1)
+        if not np.all(np.isfinite(alpha)):
+            return {
+                'reg1': float(reg1),
+                'oversampling_budget': float('nan'),
+                'alpha': alpha,
+                'alpha_rounded': None,
+                'pi': np.full(self._n_classes, np.nan, dtype=self._dtype),
+            }
+        pi = alpha.dot(self._H.cpu().numpy()) / np.sum(alpha)
+        return {
+            'reg1': float(reg1),
+            'oversampling_budget': float(self.compute_oversampling_budget(alpha)),
+            'alpha': alpha,
+            'alpha_rounded': np.rint(alpha).astype(np.int64),
+            'pi': pi,
+        }
